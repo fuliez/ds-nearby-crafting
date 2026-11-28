@@ -1,4 +1,6 @@
 local IsPaused = GLOBAL.IsPaused
+local pcall = GLOBAL.pcall
+local error = GLOBAL.error
 local NearbyCrafting = GLOBAL.require("nearby_crafting")
 
 -- 读取并注入 Mod 配置项
