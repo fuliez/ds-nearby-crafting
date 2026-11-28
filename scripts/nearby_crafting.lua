@@ -24,6 +24,8 @@ local EXCLUDED_CONTAINER_PREFABS = {
 
 -- FindEntities 排除标签（同时隔离单机 INLIMBO 与哈姆雷特跨房间 INTERIOR_LIMBO）
 local SEARCH_EXCLUDE_TAGS = { "INLIMBO", "INTERIOR_LIMBO", "FX", "NOCLICK", "DECOR", "player" }
+local PROTOTYPER_MUST_TAGS = { "prototyper" }
+local PROTOTYPER_EXCLUDE_TAGS = { "INLIMBO", "INTERIOR_LIMBO", "burnt" }
 
 -- 默认配置（会由 modmain 注入实际 GetModConfigData 值）
 local DEFAULT_CONFIG = {
@@ -31,6 +33,7 @@ local DEFAULT_CONFIG = {
     consume_priority = "player_first",
     container_scope = "all",
     include_ground = true,
+    extend_tech_range = true,
 }
 
 local active_config = {
@@ -38,6 +41,7 @@ local active_config = {
     consume_priority = DEFAULT_CONFIG.consume_priority,
     container_scope = DEFAULT_CONFIG.container_scope,
     include_ground = DEFAULT_CONFIG.include_ground,
+    extend_tech_range = DEFAULT_CONFIG.extend_tech_range,
 }
 
 -- 按玩家实体记录制作作用域深度（支持嵌套调用 + pcall 异常安全退出）
@@ -45,6 +49,10 @@ local scope_depth_by_inst = setmetatable({}, { __mode = "k" })
 
 -- 按玩家实体记录单帧扫描快照缓存
 local scan_cache_by_inst = setmetatable({}, { __mode = "k" })
+
+-- 按玩家实体记录附近科技/魔法机器短时扫描缓存（Builder:OnUpdate 每帧调用，节流降低开销）
+local tech_cache_by_inst = setmetatable({}, { __mode = "k" })
+local TECH_SCAN_INTERVAL = 0.1
 
 function NearbyCrafting.Configure(cfg)
     if type(cfg) ~= "table" then
@@ -68,6 +76,9 @@ function NearbyCrafting.Configure(cfg)
     end
     if cfg.include_ground ~= nil then
         active_config.include_ground = cfg.include_ground and true or false
+    end
+    if cfg.extend_tech_range ~= nil then
+        active_config.extend_tech_range = cfg.extend_tech_range and true or false
     end
 end
 
@@ -707,6 +718,213 @@ function NearbyCrafting.CheckAndRefreshUI(player, force_refresh_event)
     if force_refresh_event or sig ~= player._nearby_crafting_sig then
         player._nearby_crafting_sig = sig
         player:PushEvent("refreshcrafting")
+    end
+end
+
+-- ============================================================================
+-- 科技与魔法机器范围扩展（与箱子/地面搜索范围 search_radius 保持一致）
+-- 特点：
+--   1. 仅作用于科技/魔法类建筑原型机（SCIENCE > 0 或 MAGIC > 0，涵盖一本/二本/
+--      海上实验室/灵子分解器/暗影操控器/海盗帽机/猪魔法机及标准第三方 Mod 机器），
+--      绝不误触远古伪科学站/黑曜石工作台的光源、城市钥匙或室内装修原型机。
+--   2. 多机科技树自动取最高等级合并（站在箱子区即可同时享有炼金引擎 + 暗影操控器，
+--      解决原版多台机器互相挤掉、只认最近 1 台的问题）。
+--   3. 精确去重 techtreechange 事件：在 4~search_radius 范围内进出原版贴身圈时，
+--      若最终科技等级未变化，绝不误推事件（防止哈姆雷特制作栏闪关或每帧重刷）。
+-- ============================================================================
+
+local function ShallowCopyTable(tbl)
+    local out = {}
+    if tbl ~= nil then
+        for k, v in pairs(tbl) do
+            out[k] = v
+        end
+    end
+    return out
+end
+
+local function AreTechTreesEqual(a, b)
+    if a == b then
+        return true
+    end
+    if a == nil or b == nil then
+        return false
+    end
+    for k, v in pairs(a) do
+        if b[k] ~= v then
+            return false
+        end
+    end
+    for k, v in pairs(b) do
+        if a[k] ~= v then
+            return false
+        end
+    end
+    return true
+end
+
+local function IsEligibleTechOrMagicMachine(ent, player)
+    if ent == nil or ent == player or not ent:IsValid() then
+        return false
+    end
+    local cmp = ent.components
+    if cmp == nil or cmp.prototyper == nil then
+        return false
+    end
+    -- 排除随身物品类原型机（如 key_to_city、devtool）
+    if cmp.inventoryitem ~= nil then
+        return false
+    end
+    if ent:HasTag("burnt") or ent:HasTag("INLIMBO") or ent:HasTag("INTERIOR_LIMBO") then
+        return false
+    end
+    if cmp.burnable ~= nil and cmp.burnable:IsBurning() then
+        return false
+    end
+
+    local proto = cmp.prototyper
+    if proto.GetIsDisabled ~= nil and proto:GetIsDisabled() then
+        return false
+    end
+    if proto.CanCurrentlyPrototype ~= nil and not proto:CanCurrentlyPrototype() then
+        return false
+    end
+
+    local trees = proto.trees
+    if type(trees) ~= "table" then
+        return false
+    end
+
+    -- 仅限提供科技（SCIENCE）或魔法（MAGIC）等级的机器
+    local sci = trees.SCIENCE or 0
+    local mag = trees.MAGIC or 0
+    return sci > 0 or mag > 0
+end
+
+local function GetNearbyTechAndMagicLevels(player)
+    local radius = active_config.search_radius or DEFAULT_CONFIG.search_radius
+    if not active_config.extend_tech_range or radius <= 0 or player == nil or not player:IsValid() or player.Transform == nil then
+        return 0, 0, 0
+    end
+
+    local now = GetTime and GetTime() or 0
+    local cached = tech_cache_by_inst[player]
+    if cached ~= nil and (now - cached.time) < TECH_SCAN_INTERVAL then
+        -- 若上次命中的机器均仍有效，直接复用，极低开销
+        local still_valid = true
+        for _, m in ipairs(cached.machines) do
+            if not m:IsValid() then
+                still_valid = false
+                break
+            end
+        end
+        if still_valid then
+            return cached.science, cached.magic, cached.water
+        end
+    end
+
+    local px, py, pz = player.Transform:GetWorldPosition()
+    local ents = TheSim:FindEntities(px, py, pz, radius, PROTOTYPER_MUST_TAGS, PROTOTYPER_EXCLUDE_TAGS)
+
+    local max_science = 0
+    local max_magic = 0
+    local max_water = 0
+    local machines = {}
+
+    for _, ent in ipairs(ents) do
+        if IsEligibleTechOrMagicMachine(ent, player) then
+            local trees = ent.components.prototyper.trees
+            local sci = trees.SCIENCE or 0
+            local mag = trees.MAGIC or 0
+            local wat = trees.WATER or 0
+            if sci > max_science then
+                max_science = sci
+            end
+            if mag > max_magic then
+                max_magic = mag
+            end
+            if wat > max_water then
+                max_water = wat
+            end
+            table.insert(machines, ent)
+        end
+    end
+
+    tech_cache_by_inst[player] = {
+        time = now,
+        science = max_science,
+        magic = max_magic,
+        water = max_water,
+        machines = machines,
+    }
+    return max_science, max_magic, max_water
+end
+
+-- 包装 Builder:EvaluateTechTrees：保留全 DLC 原版贴身逻辑，同时合并扩展范围内的科技/魔法机器等级
+function NearbyCrafting.EvaluateTechTrees(builder, old_evaluate_fn)
+    if builder == nil or builder.inst == nil or not builder.inst:IsValid() then
+        return old_evaluate_fn(builder)
+    end
+
+    if not active_config.extend_tech_range then
+        builder._nc_vanilla_trees = nil
+        return old_evaluate_fn(builder)
+    end
+
+    local inst = builder.inst
+    local prev_final_trees = ShallowCopyTable(builder.accessible_tech_trees)
+
+    -- 还原上一帧原版计算出的科技树，防止原版把我们扩展的等级误判为“需要重置”
+    if builder._nc_vanilla_trees ~= nil then
+        builder.accessible_tech_trees = ShallowCopyTable(builder._nc_vanilla_trees)
+    end
+
+    -- 在原版 EvaluateTechTrees 执行期间拦截其内部的 techtreechange，待最终合并完毕后再统一判定
+    local old_push_event = inst.PushEvent
+    inst.PushEvent = function(self_inst, event, data)
+        if event == "techtreechange" then
+            return
+        end
+        return old_push_event(self_inst, event, data)
+    end
+
+    local ok, err = pcall(old_evaluate_fn, builder)
+    inst.PushEvent = old_push_event
+    if not ok then
+        error(err, 0)
+    end
+
+    -- 记录本帧原版结果（安全浅拷贝，避免污染 TECH.NONE 等全局常量表）
+    local vanilla_trees = ShallowCopyTable(builder.accessible_tech_trees)
+    builder._nc_vanilla_trees = vanilla_trees
+
+    -- 扫描并合并扩展范围内的科技/魔法机器最高等级（正确叠加角色自带 science_bonus / magic_bonus）
+    local final_trees = ShallowCopyTable(vanilla_trees)
+    local ext_sci, ext_mag, ext_wat = GetNearbyTechAndMagicLevels(inst)
+
+    if ext_sci > 0 then
+        local sci_with_bonus = ext_sci + (builder.science_bonus or 0)
+        if sci_with_bonus > (final_trees.SCIENCE or 0) then
+            final_trees.SCIENCE = sci_with_bonus
+        end
+    end
+    if ext_mag > 0 then
+        local mag_with_bonus = ext_mag + (builder.magic_bonus or 0)
+        if mag_with_bonus > (final_trees.MAGIC or 0) then
+            final_trees.MAGIC = mag_with_bonus
+        end
+    end
+    if ext_wat > 0 then
+        if ext_wat > (final_trees.WATER or 0) then
+            final_trees.WATER = ext_wat
+        end
+    end
+
+    builder.accessible_tech_trees = final_trees
+
+    -- 仅当最终科技树确实发生变化时，推送唯一一次 techtreechange 事件
+    if not AreTechTreesEqual(prev_final_trees, final_trees) then
+        inst:PushEvent("techtreechange", { level = final_trees })
     end
 end
 

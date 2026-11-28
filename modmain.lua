@@ -17,11 +17,17 @@ if INCLUDE_GROUND == nil then
     INCLUDE_GROUND = true
 end
 
+local EXTEND_TECH_RANGE = GetModConfigData("extend_tech_range")
+if EXTEND_TECH_RANGE == nil then
+    EXTEND_TECH_RANGE = true
+end
+
 NearbyCrafting.Configure({
     search_radius = SEARCH_RADIUS,
     consume_priority = CONSUME_PRIORITY,
     container_scope = CONTAINER_SCOPE,
     include_ground = INCLUDE_GROUND,
+    extend_tech_range = EXTEND_TECH_RANGE,
 })
 
 -- ============================================================================
@@ -107,6 +113,7 @@ AddComponentPostInit("builder", function(self)
     local old_can_build = mt.CanBuild
     local old_get_ingredients = mt.GetIngredients
     local old_remove_ingredients = mt.RemoveIngredients
+    local old_evaluate_tech_trees = mt.EvaluateTechTrees
 
     if old_can_build ~= nil then
         mt.CanBuild = function(builder, recname)
@@ -136,6 +143,12 @@ AddComponentPostInit("builder", function(self)
                 error(res, 0)
             end
             return res
+        end
+    end
+
+    if old_evaluate_tech_trees ~= nil then
+        mt.EvaluateTechTrees = function(builder)
+            return NearbyCrafting.EvaluateTechTrees(builder, old_evaluate_tech_trees)
         end
     end
 end)
