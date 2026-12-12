@@ -9,7 +9,18 @@ if type(SEARCH_RADIUS) ~= "number" or SEARCH_RADIUS <= 0 then
     SEARCH_RADIUS = 12
 end
 
-local CONSUME_PRIORITY = GetModConfigData("consume_priority") or "player_first"
+local function ReadPriority(name, default_val)
+    local v = GetModConfigData(name)
+    if type(v) == "number" and v >= 1 and v <= 4 then
+        return v
+    end
+    return default_val
+end
+
+local PRIORITY_GROUND = ReadPriority("priority_ground", 1)
+local PRIORITY_CHEST = ReadPriority("priority_chest", 2)
+local PRIORITY_PET = ReadPriority("priority_pet", 3)
+local PRIORITY_PLAYER = ReadPriority("priority_player", 4)
 local CONTAINER_SCOPE = GetModConfigData("container_scope") or "all"
 
 local INCLUDE_GROUND = GetModConfigData("include_ground")
@@ -24,7 +35,10 @@ end
 
 NearbyCrafting.Configure({
     search_radius = SEARCH_RADIUS,
-    consume_priority = CONSUME_PRIORITY,
+    priority_ground = PRIORITY_GROUND,
+    priority_chest = PRIORITY_CHEST,
+    priority_pet = PRIORITY_PET,
+    priority_player = PRIORITY_PLAYER,
     container_scope = CONTAINER_SCOPE,
     include_ground = INCLUDE_GROUND,
     extend_tech_range = EXTEND_TECH_RANGE,

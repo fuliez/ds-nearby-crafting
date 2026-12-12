@@ -28,9 +28,13 @@ local PROTOTYPER_MUST_TAGS = { "prototyper" }
 local PROTOTYPER_EXCLUDE_TAGS = { "INLIMBO", "INTERIOR_LIMBO", "burnt" }
 
 -- 默认配置（会由 modmain 注入实际 GetModConfigData 值）
+-- 默认消耗优先级：地面(1) → 箱子(2) → 宠物箱子(3) → 人物身上(4)
 local DEFAULT_CONFIG = {
     search_radius = 12,
-    consume_priority = "player_first",
+    priority_ground = 1,
+    priority_chest = 2,
+    priority_pet = 3,
+    priority_player = 4,
     container_scope = "all",
     include_ground = true,
     extend_tech_range = true,
@@ -38,11 +42,32 @@ local DEFAULT_CONFIG = {
 
 local active_config = {
     search_radius = DEFAULT_CONFIG.search_radius,
-    consume_priority = DEFAULT_CONFIG.consume_priority,
+    priority_ground = DEFAULT_CONFIG.priority_ground,
+    priority_chest = DEFAULT_CONFIG.priority_chest,
+    priority_pet = DEFAULT_CONFIG.priority_pet,
+    priority_player = DEFAULT_CONFIG.priority_player,
+    consume_order = { "ground", "chest", "pet", "player" },
     container_scope = DEFAULT_CONFIG.container_scope,
     include_ground = DEFAULT_CONFIG.include_ground,
     extend_tech_range = DEFAULT_CONFIG.extend_tech_range,
 }
+
+-- 预计算四来源消耗顺序（数字越小越优先；同优先级按默认序：地面 → 箱子 → 宠物箱子 → 人物身上）
+local function RebuildConsumeOrder()
+    local items = {
+        { key = "ground", prio = active_config.priority_ground or 1, tie = 1 },
+        { key = "chest", prio = active_config.priority_chest or 2, tie = 2 },
+        { key = "pet", prio = active_config.priority_pet or 3, tie = 3 },
+        { key = "player", prio = active_config.priority_player or 4, tie = 4 },
+    }
+    table.sort(items, function(a, b)
+        if a.prio ~= b.prio then
+            return a.prio < b.prio
+        end
+        return a.tie < b.tie
+    end)
+    active_config.consume_order = { items[1].key, items[2].key, items[3].key, items[4].key }
+end
 
 -- 按玩家实体记录制作作用域深度（支持嵌套调用 + pcall 异常安全退出）
 local scope_depth_by_inst = setmetatable({}, { __mode = "k" })
@@ -61,11 +86,17 @@ function NearbyCrafting.Configure(cfg)
     if type(cfg.search_radius) == "number" and cfg.search_radius > 0 then
         active_config.search_radius = cfg.search_radius
     end
-    if cfg.consume_priority == "player_first"
-        or cfg.consume_priority == "ground_first"
-        or cfg.consume_priority == "chest_first"
-    then
-        active_config.consume_priority = cfg.consume_priority
+    if type(cfg.priority_ground) == "number" and cfg.priority_ground >= 1 and cfg.priority_ground <= 4 then
+        active_config.priority_ground = cfg.priority_ground
+    end
+    if type(cfg.priority_chest) == "number" and cfg.priority_chest >= 1 and cfg.priority_chest <= 4 then
+        active_config.priority_chest = cfg.priority_chest
+    end
+    if type(cfg.priority_pet) == "number" and cfg.priority_pet >= 1 and cfg.priority_pet <= 4 then
+        active_config.priority_pet = cfg.priority_pet
+    end
+    if type(cfg.priority_player) == "number" and cfg.priority_player >= 1 and cfg.priority_player <= 4 then
+        active_config.priority_player = cfg.priority_player
     end
     if cfg.container_scope == "all"
         or cfg.container_scope == "chest_and_pet"
@@ -80,6 +111,7 @@ function NearbyCrafting.Configure(cfg)
     if cfg.extend_tech_range ~= nil then
         active_config.extend_tech_range = cfg.extend_tech_range and true or false
     end
+    RebuildConsumeOrder()
 end
 
 function NearbyCrafting.GetConfig()
@@ -145,6 +177,22 @@ local function DistSqXZ(ax, az, bx, bz)
     local dx = ax - bx
     local dz = az - bz
     return dx * dx + dz * dz
+end
+
+-- 判断一个容器实体是否为跟随宠物箱（切斯特 / 鹈鹕 / 鸟箱 / 哈奇及带 companion 标签的宠物箱）
+local function IsPetContainer(ent)
+    if ent == nil then
+        return false
+    end
+    local prefab = ent.prefab
+    if prefab == "chester" or prefab == "packim" or prefab == "ro_bin" or prefab == "hutch" then
+        return true
+    end
+    return ent:HasTag("companion")
+        or ent:HasTag("chester")
+        or ent:HasTag("packim")
+        or ent:HasTag("ro_bin")
+        or ent:HasTag("hutch")
 end
 
 -- 判断一个实体是否为合法的“附近储物容器”（不包含已打开容器和玩家穿戴背包，防止重复计算）
@@ -227,7 +275,7 @@ local function IsEligibleNearbyContainer(ent, player, inv, container_scope)
 
     -- 按配置过滤容器类型范围
     local is_pack = (container.type == "pack")
-    local is_pet = ent:HasTag("companion") or ent:HasTag("chester") or ent:HasTag("packim") or ent:HasTag("ro_bin")
+    local is_pet = IsPetContainer(ent)
 
     if container_scope == "chest_only" then
         if is_boat or is_pack or is_pet then
@@ -333,7 +381,7 @@ end
 -- 扫描玩家周围的合法容器与地面物品，并构建单帧缓存快照
 function NearbyCrafting.GetNearbySnapshot(player, force_refresh)
     if player == nil or not player:IsValid() or player.Transform == nil then
-        return { containers = {}, ground_items = {}, counts = {} }
+        return { chest_containers = {}, pet_containers = {}, ground_items = {}, counts = {} }
     end
 
     local now = GetTime and GetTime() or 0
@@ -346,7 +394,8 @@ function NearbyCrafting.GetNearbySnapshot(player, force_refresh)
     local container_scope = active_config.container_scope or DEFAULT_CONFIG.container_scope
     local include_ground = active_config.include_ground ~= false
 
-    local containers = {}
+    local chest_containers = {}
+    local pet_containers = {}
     local ground_items = {}
     local counts = {}
 
@@ -364,16 +413,16 @@ function NearbyCrafting.GetNearbySnapshot(player, force_refresh)
                 local ex, _, ez = ent.Transform:GetWorldPosition()
                 local dsq = DistSqXZ(px, pz, ex, ez)
 
-                -- 1. 收集附近合法容器
+                -- 1. 收集附近合法容器，并拆分为普通箱子/储物容器与宠物箱两个独立桶
                 if container_scope ~= "none" and IsEligibleNearbyContainer(ent, player, inv, container_scope) then
                     if ent.prefab == "roottrunk_child" then
-                        -- 哈姆雷特共享根箱：未打开时物品存于世界共享 roottrunk 中，去重仅计入一次
+                        -- 哈姆雷特共享根箱：未打开时物品存于世界共享 roottrunk 中，去重仅计入一次（归入箱子类）
                         if not roottrunk_open and not roottrunk_added then
                             local shared_trunk = GetSharedRootTrunkEntity()
                             if shared_trunk ~= nil and not seen_container[shared_trunk] then
                                 seen_container[shared_trunk] = true
                                 roottrunk_added = true
-                                table.insert(containers, {
+                                table.insert(chest_containers, {
                                     ent = shared_trunk,
                                     container = shared_trunk.components.container,
                                     dsq = dsq,
@@ -382,7 +431,8 @@ function NearbyCrafting.GetNearbySnapshot(player, force_refresh)
                         end
                     elseif not seen_container[ent] then
                         seen_container[ent] = true
-                        table.insert(containers, {
+                        local bucket = IsPetContainer(ent) and pet_containers or chest_containers
+                        table.insert(bucket, {
                             ent = ent,
                             container = ent.components.container,
                             dsq = dsq,
@@ -406,29 +456,33 @@ function NearbyCrafting.GetNearbySnapshot(player, force_refresh)
             end
         end
 
-        -- 附近容器按距离由近到远排序，并汇总容器内各材料数量
-        if #containers > 1 then
-            table.sort(containers, function(a, b)
-                if a.dsq ~= b.dsq then
-                    return a.dsq < b.dsq
-                end
-                return (a.ent.GUID or 0) < (b.ent.GUID or 0)
-            end)
-        end
-
-        for _, entry in ipairs(containers) do
-            local slots = entry.container.slots
-            if slots ~= nil then
-                for _, item in pairs(slots) do
-                    if item ~= nil and item:IsValid() and item.prefab ~= nil then
-                        local sz = GetStackSize(item)
-                        if sz > 0 then
-                            counts[item.prefab] = (counts[item.prefab] or 0) + sz
+        local function SortContainerBucket(list)
+            if #list > 1 then
+                table.sort(list, function(a, b)
+                    if a.dsq ~= b.dsq then
+                        return a.dsq < b.dsq
+                    end
+                    return (a.ent.GUID or 0) < (b.ent.GUID or 0)
+                end)
+            end
+            for _, entry in ipairs(list) do
+                local slots = entry.container.slots
+                if slots ~= nil then
+                    for _, item in pairs(slots) do
+                        if item ~= nil and item:IsValid() and item.prefab ~= nil then
+                            local sz = GetStackSize(item)
+                            if sz > 0 then
+                                counts[item.prefab] = (counts[item.prefab] or 0) + sz
+                            end
                         end
                     end
                 end
             end
         end
+
+        -- 附近箱子与宠物箱各自按距离由近到远排序，并汇总容器内各材料数量
+        SortContainerBucket(chest_containers)
+        SortContainerBucket(pet_containers)
 
         -- 附近地面物品排序：小堆叠优先（清理零散物品），同堆叠数则距离由近到远
         if #ground_items > 1 then
@@ -446,7 +500,8 @@ function NearbyCrafting.GetNearbySnapshot(player, force_refresh)
 
     local snapshot = {
         time = now,
-        containers = containers,
+        chest_containers = chest_containers,
+        pet_containers = pet_containers,
         ground_items = ground_items,
         counts = counts,
     }
@@ -463,20 +518,69 @@ function NearbyCrafting.CountNearby(player, prefab)
     return snapshot.counts[prefab] or 0
 end
 
--- 从附近容器收集指定数量的制作材料（放入 crafting_items 表，返回新增数量）
-local function CollectFromNearbyContainers(snapshot, prefab, needed, crafting_items)
-    if needed <= 0 then
+-- 提取玩家当前已打开的外部容器（按普通箱子 vs 宠物箱精准分类，排除穿戴背包与不可制作容器）
+-- 确保即使正开着木箱或切斯特制作，依然严格遵守「地面 / 箱子 / 宠物箱 / 人物」的 1~4 优先级
+local function GetOpenContainersByKind(inv, player, want_pet)
+    local result = {}
+    if inv == nil or inv.opencontainers == nil then
+        return result
+    end
+    local overflow = inv.overflow and inv.overflow.components and inv.overflow.components.container or nil
+    local px, pz = 0, 0
+    local has_pos = (player ~= nil and player:IsValid() and player.Transform ~= nil)
+    if has_pos then
+        px, _, pz = player.Transform:GetWorldPosition()
+    end
+
+    for container_inst in pairs(inv.opencontainers) do
+        if container_inst ~= nil and container_inst:IsValid() then
+            local container = container_inst.components
+                and (container_inst.components.container or container_inst.components.inventory)
+                or nil
+            if container ~= nil and container ~= overflow and not container.excludefromcrafting then
+                if IsPetContainer(container_inst) == want_pet then
+                    local dsq = 0
+                    if has_pos and container_inst.Transform ~= nil then
+                        local cx, _, cz = container_inst.Transform:GetWorldPosition()
+                        dsq = DistSqXZ(px, pz, cx, cz)
+                    end
+                    table.insert(result, {
+                        ent = container_inst,
+                        container = container,
+                        dsq = dsq,
+                    })
+                end
+            end
+        end
+    end
+
+    if #result > 1 then
+        table.sort(result, function(a, b)
+            if a.dsq ~= b.dsq then
+                return a.dsq < b.dsq
+            end
+            return (a.ent.GUID or 0) < (b.ent.GUID or 0)
+        end)
+    end
+    return result
+end
+
+-- 从指定容器列表收集指定数量的制作材料（放入 crafting_items 表，返回新增数量）
+local function CollectFromContainerList(container_list, prefab, needed, crafting_items)
+    if needed <= 0 or container_list == nil then
         return 0
     end
     local collected = 0
-    for _, entry in ipairs(snapshot.containers) do
+    for _, entry in ipairs(container_list) do
         local container = entry.container
-        if entry.ent:IsValid() and container ~= nil then
+        if entry.ent:IsValid() and container ~= nil and container.GetCraftingIngredient ~= nil then
             local items = container:GetCraftingIngredient(prefab, needed - collected, true)
-            for item_inst, cnt in pairs(items) do
-                if item_inst ~= nil and item_inst:IsValid() and cnt > 0 then
-                    crafting_items[item_inst] = (crafting_items[item_inst] or 0) + cnt
-                    collected = collected + cnt
+            if items ~= nil then
+                for item_inst, cnt in pairs(items) do
+                    if item_inst ~= nil and item_inst:IsValid() and cnt > 0 then
+                        crafting_items[item_inst] = (crafting_items[item_inst] or 0) + cnt
+                        collected = collected + cnt
+                    end
                 end
             end
             if collected >= needed then
@@ -510,13 +614,21 @@ local function CollectFromGroundItems(snapshot, prefab, needed, crafting_items)
     return collected
 end
 
--- 从玩家自身（含已打开容器、主物品栏、穿戴背包、鼠标手持）收集指定数量材料
+-- 仅从玩家自身（主物品栏、穿戴背包、鼠标手持）收集指定数量材料
+-- 临时屏蔽 inv.opencontainers（已在箱子/宠物箱各自优先级桶中精准处理），全程 pcall 保证无条件还原
 local function CollectFromPlayer(inv, old_get_fn, prefab, needed, crafting_items)
     if needed <= 0 then
         return 0
     end
+    local saved_open = inv.opencontainers
+    inv.opencontainers = {}
+    local ok, items = pcall(old_get_fn, inv, prefab, needed)
+    inv.opencontainers = saved_open
+    if not ok then
+        error(items, 0)
+    end
+
     local collected = 0
-    local items = old_get_fn(inv, prefab, needed)
     if items ~= nil then
         for item_inst, cnt in pairs(items) do
             if item_inst ~= nil and item_inst:IsValid() and cnt > 0 then
@@ -528,35 +640,38 @@ local function CollectFromPlayer(inv, old_get_fn, prefab, needed, crafting_items
     return collected
 end
 
--- 按配置的消耗优先顺序收集制作材料
+-- 按配置的 1~4 优先级排序收集制作材料（默认：地面 → 箱子 → 宠物箱子 → 人物身上）
 function NearbyCrafting.GetCraftingIngredient(inv, old_get_fn, prefab, amount)
     local player = inv.inst
     local snapshot = NearbyCrafting.GetNearbySnapshot(player, false)
-    local priority = active_config.consume_priority or DEFAULT_CONFIG.consume_priority
+    local order = active_config.consume_order
 
     local crafting_items = {}
     local total = 0
-
-    local order
-    if priority == "ground_first" then
-        order = { "ground", "chest", "player" }
-    elseif priority == "chest_first" then
-        order = { "chest", "ground", "player" }
-    else
-        order = { "player", "chest", "ground" }
-    end
 
     for _, src in ipairs(order) do
         local remaining = amount - total
         if remaining <= 0 then
             break
         end
-        if src == "player" then
-            total = total + CollectFromPlayer(inv, old_get_fn, prefab, remaining, crafting_items)
-        elseif src == "chest" then
-            total = total + CollectFromNearbyContainers(snapshot, prefab, remaining, crafting_items)
-        elseif src == "ground" then
+        if src == "ground" then
             total = total + CollectFromGroundItems(snapshot, prefab, remaining, crafting_items)
+        elseif src == "chest" then
+            local open_chests = GetOpenContainersByKind(inv, player, false)
+            local got = CollectFromContainerList(open_chests, prefab, remaining, crafting_items)
+            total = total + got
+            if total < amount then
+                total = total + CollectFromContainerList(snapshot.chest_containers, prefab, amount - total, crafting_items)
+            end
+        elseif src == "pet" then
+            local open_pets = GetOpenContainersByKind(inv, player, true)
+            local got = CollectFromContainerList(open_pets, prefab, remaining, crafting_items)
+            total = total + got
+            if total < amount then
+                total = total + CollectFromContainerList(snapshot.pet_containers, prefab, amount - total, crafting_items)
+            end
+        elseif src == "player" then
+            total = total + CollectFromPlayer(inv, old_get_fn, prefab, remaining, crafting_items)
         end
     end
 
@@ -598,15 +713,19 @@ function NearbyCrafting.RemoveItemForCrafting(inv, old_remove_fn, item, wholesta
 end
 
 -- 按名称扣除指定数量材料（主要供哈姆雷特 Shopper:PayMoney 扣除呼噜币时使用）
-local function ConsumeFromNearbyContainers(snapshot, prefab, needed)
-    if needed <= 0 then
+local function ConsumeFromContainerList(container_list, prefab, needed)
+    if needed <= 0 or container_list == nil then
         return 0
     end
     local consumed = 0
-    for _, entry in ipairs(snapshot.containers) do
-        if entry.ent:IsValid() and entry.container ~= nil then
-            local got = entry.container:ConsumeByName(prefab, needed - consumed)
-            consumed = consumed + (got or 0)
+    for _, entry in ipairs(container_list) do
+        if entry.ent:IsValid() and entry.container ~= nil and entry.container.ConsumeByName ~= nil then
+            local left = needed - consumed
+            local got = entry.container:ConsumeByName(prefab, left) or 0
+            if got > left then
+                got = left
+            end
+            consumed = consumed + got
             if consumed >= needed then
                 break
             end
@@ -650,33 +769,39 @@ function NearbyCrafting.ConsumeByNameForCrafting(inv, old_count_fn, old_consume_
     NearbyCrafting.InvalidateCache(player)
 
     local snapshot = NearbyCrafting.GetNearbySnapshot(player, true)
-    local priority = active_config.consume_priority or DEFAULT_CONFIG.consume_priority
-
-    local order
-    if priority == "ground_first" then
-        order = { "ground", "chest", "player" }
-    elseif priority == "chest_first" then
-        order = { "chest", "ground", "player" }
-    else
-        order = { "player", "chest", "ground" }
-    end
+    local order = active_config.consume_order
 
     local remaining = amount
     for _, src in ipairs(order) do
         if remaining <= 0 then
             break
         end
-        if src == "player" then
-            local player_has = old_count_fn(inv, prefab, checkallcontainers) or 0
+        if src == "ground" then
+            remaining = remaining - ConsumeFromGroundItems(snapshot, prefab, remaining)
+        elseif src == "chest" then
+            if checkallcontainers then
+                local open_chests = GetOpenContainersByKind(inv, player, false)
+                remaining = remaining - ConsumeFromContainerList(open_chests, prefab, remaining)
+            end
+            if remaining > 0 then
+                remaining = remaining - ConsumeFromContainerList(snapshot.chest_containers, prefab, remaining)
+            end
+        elseif src == "pet" then
+            if checkallcontainers then
+                local open_pets = GetOpenContainersByKind(inv, player, true)
+                remaining = remaining - ConsumeFromContainerList(open_pets, prefab, remaining)
+            end
+            if remaining > 0 then
+                remaining = remaining - ConsumeFromContainerList(snapshot.pet_containers, prefab, remaining)
+            end
+        elseif src == "player" then
+            -- checkallcontainers = false 仅统计并扣除人物主物品栏、穿戴背包与鼠标手持，严格不越权碰已打开外部箱/宠物箱
+            local player_has = old_count_fn(inv, prefab, false) or 0
             local take = math.min(player_has, remaining)
             if take > 0 then
-                old_consume_fn(inv, prefab, take, checkallcontainers)
+                old_consume_fn(inv, prefab, take, false)
                 remaining = remaining - take
             end
-        elseif src == "chest" then
-            remaining = remaining - ConsumeFromNearbyContainers(snapshot, prefab, remaining)
-        elseif src == "ground" then
-            remaining = remaining - ConsumeFromGroundItems(snapshot, prefab, remaining)
         end
     end
 
