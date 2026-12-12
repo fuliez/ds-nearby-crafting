@@ -526,10 +526,10 @@ local function GetOpenContainersByKind(inv, player, want_pet)
         return result
     end
     local overflow = inv.overflow and inv.overflow.components and inv.overflow.components.container or nil
-    local px, pz = 0, 0
+    local px, py, pz = 0, 0, 0
     local has_pos = (player ~= nil and player:IsValid() and player.Transform ~= nil)
     if has_pos then
-        px, _, pz = player.Transform:GetWorldPosition()
+        px, py, pz = player.Transform:GetWorldPosition()
     end
 
     for container_inst in pairs(inv.opencontainers) do
